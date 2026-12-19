@@ -37,16 +37,38 @@ static void reset_child_signals(void) {
     (void)sigaction(SIGPIPE, &sa, NULL);
 }
 
+static int decode_status(int status) {
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
+static pid_t waitpid_retry(pid_t pid, int *status, int options) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, options);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 void shell_reap_jobs(ShellState *state) {
     if (state == NULL) {
         return;
     }
     for (size_t i = 0U; i < SHELL_MAX_JOBS; i++) {
-        if (state->jobs[i].active) {
+        if (state->jobs[i].active && !state->jobs[i].done) {
             int st = 0;
             pid_t r = waitpid(state->jobs[i].pid, &st, WNOHANG);
-            if (r == state->jobs[i].pid || (r < 0 && errno == ECHILD)) {
+            if (r == state->jobs[i].pid) {
+                state->jobs[i].done = 1;
+                state->jobs[i].exit_status = decode_status(st);
+            } else if (r < 0 && errno == ECHILD) {
                 state->jobs[i].active = 0;
+                state->jobs[i].done = 0;
             }
         }
     }
@@ -56,15 +78,29 @@ static void register_job(ShellState *state, pid_t pid, const char *cmd_name) {
     if (state == NULL || pid <= 0) {
         return;
     }
+    int slot = -1;
     for (size_t i = 0U; i < SHELL_MAX_JOBS; i++) {
         if (!state->jobs[i].active) {
-            state->jobs[i].id = state->next_job_id++;
-            state->jobs[i].pid = pid;
-            state->jobs[i].active = 1;
-            snprintf(state->jobs[i].cmd, sizeof(state->jobs[i].cmd), "%s",
-                     cmd_name != NULL ? cmd_name : "job");
-            return;
+            slot = (int)i;
+            break;
         }
+    }
+    if (slot < 0) {
+        for (size_t i = 0U; i < SHELL_MAX_JOBS; i++) {
+            if (state->jobs[i].done) {
+                slot = (int)i;
+                break;
+            }
+        }
+    }
+    if (slot >= 0) {
+        state->jobs[slot].id = state->next_job_id++;
+        state->jobs[slot].pid = pid;
+        state->jobs[slot].active = 1;
+        state->jobs[slot].done = 0;
+        state->jobs[slot].exit_status = 0;
+        snprintf(state->jobs[slot].cmd, sizeof(state->jobs[slot].cmd), "%s",
+                 cmd_name != NULL ? cmd_name : "job");
     }
 }
 
@@ -235,23 +271,49 @@ static int run_pipeline(ShellState *state, const Pipeline *pl) {
     int last_code = 0;
     for (size_t i = 0; i < pl->count; i++) {
         int status = 0;
-        if (waitpid(pids[i], &status, 0) > 0 && i + 1U == pl->count) {
-            if (WIFEXITED(status)) {
-                last_code = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                last_code = 128 + WTERMSIG(status);
-            }
+        if (waitpid_retry(pids[i], &status, 0) > 0 && i + 1U == pl->count) {
+            last_code = decode_status(status);
         }
     }
     free(pids);
     return last_code;
 }
 
+static int expand_str_slot(char **slot, int last_status) {
+    if (*slot == NULL) {
+        return 0;
+    }
+    char *expanded = shell_expand_word(*slot, last_status);
+    if (expanded == NULL) {
+        return -1;
+    }
+    free(*slot);
+    *slot = expanded;
+    return 0;
+}
+
+static int expand_pipeline(Pipeline *pl, int last_status) {
+    for (size_t c = 0U; c < pl->count; c++) {
+        Command *cmd = &pl->cmds[c];
+        for (size_t a = 0U; a < cmd->argc; a++) {
+            if (expand_str_slot(&cmd->argv[a], last_status) != 0) {
+                return -1;
+            }
+        }
+        if (expand_str_slot(&cmd->redir_in, last_status) != 0
+            || expand_str_slot(&cmd->redir_out, last_status) != 0
+            || expand_str_slot(&cmd->redir_err, last_status) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int shell_eval_line(ShellState *state, const char *line) {
     shell_reap_jobs(state);
 
     TokenList tokens;
-    if (shell_tokenize(line, state->last_status, &tokens) != 0) {
+    if (shell_tokenize_raw(line, &tokens) != 0) {
         state->last_status = 2;
         return 2;
     }
@@ -271,7 +333,11 @@ int shell_eval_line(ShellState *state, const char *line) {
     int should_run = 1;
     for (size_t i = 0; i < seq.count; i++) {
         if (should_run) {
-            state->last_status = run_pipeline(state, &seq.pipelines[i]);
+            if (expand_pipeline(&seq.pipelines[i], state->last_status) != 0) {
+                state->last_status = 2;
+            } else {
+                state->last_status = run_pipeline(state, &seq.pipelines[i]);
+            }
         }
         if (state->should_exit) {
             break;

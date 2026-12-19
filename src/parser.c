@@ -75,6 +75,9 @@ int shell_parse(const TokenList *tokens, CommandSequence *seq) {
                     }
                     idx++;
                 } else if (t->type == TOK_REDIR_ERR_TO_OUT) {
+                    free(cmd.redir_err);
+                    cmd.redir_err = NULL;
+                    cmd.append_err = 0;
                     cmd.err_to_out = 1;
                     idx++;
                 } else {

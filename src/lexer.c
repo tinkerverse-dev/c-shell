@@ -48,6 +48,27 @@ static int sb_push_str(StrBuf *sb, const char *s) {
     return 0;
 }
 
+static int validate_braced_var(const char *line, size_t *pos) {
+    size_t p = *pos + 2U;
+    if (line[p] == '?' && line[p + 1U] == '}') {
+        *pos = p + 2U;
+        return 0;
+    }
+    size_t start = p;
+    while (line[p] != '\0' && line[p] != '}') {
+        if (!isalnum((unsigned char)line[p]) && line[p] != '_') {
+            return -1;
+        }
+        p++;
+    }
+    size_t nlen = p - start;
+    if (line[p] != '}' || nlen == 0U || nlen >= 128U || isdigit((unsigned char)line[start])) {
+        return -1;
+    }
+    *pos = p + 1U;
+    return 0;
+}
+
 static int expand_var(const char *line, size_t *pos, int last_status, StrBuf *sb) {
     (*pos)++;
     if (line[*pos] == '?') {
@@ -90,6 +111,9 @@ static int expand_var(const char *line, size_t *pos, int last_status, StrBuf *sb
         name[nlen++] = line[*pos];
         (*pos)++;
     }
+    while (isalnum((unsigned char)line[*pos]) || line[*pos] == '_') {
+        (*pos)++;
+    }
     name[nlen] = '\0';
     const char *val = getenv(name);
     return (val != NULL) ? sb_push_str(sb, val) : 0;
@@ -119,7 +143,89 @@ static int is_dquote_escapable(char ch) {
     return ch == '$' || ch == '`' || ch == '"' || ch == '\\' || ch == '\n';
 }
 
-int shell_tokenize(const char *line, int last_status, TokenList *out) {
+char *shell_expand_word(const char *raw, int last_status) {
+    if (raw == NULL) {
+        return NULL;
+    }
+    StrBuf word;
+    if (sb_init(&word) != 0) {
+        return NULL;
+    }
+    size_t i = 0U;
+    while (raw[i] != '\0') {
+        char c = raw[i];
+        if (c == '\'') {
+            i++;
+            while (raw[i] != '\0' && raw[i] != '\'') {
+                if (sb_push_char(&word, raw[i++]) != 0) {
+                    free(word.data);
+                    return NULL;
+                }
+            }
+            if (raw[i] != '\'') {
+                free(word.data);
+                return NULL;
+            }
+            i++;
+        } else if (c == '"') {
+            i++;
+            while (raw[i] != '\0' && raw[i] != '"') {
+                if (raw[i] == '\\' && raw[i + 1U] != '\0') {
+                    if (is_dquote_escapable(raw[i + 1U])) {
+                        i++;
+                        if (sb_push_char(&word, raw[i++]) != 0) {
+                            free(word.data);
+                            return NULL;
+                        }
+                    } else {
+                        if (sb_push_char(&word, raw[i++]) != 0) {
+                            free(word.data);
+                            return NULL;
+                        }
+                    }
+                } else if (raw[i] == '$') {
+                    if (expand_var(raw, &i, last_status, &word) != 0) {
+                        free(word.data);
+                        return NULL;
+                    }
+                } else {
+                    if (sb_push_char(&word, raw[i++]) != 0) {
+                        free(word.data);
+                        return NULL;
+                    }
+                }
+            }
+            if (raw[i] != '"') {
+                free(word.data);
+                return NULL;
+            }
+            i++;
+        } else if (c == '\\') {
+            if (raw[i + 1U] == '\0') {
+                free(word.data);
+                return NULL;
+            }
+            i++;
+            if (sb_push_char(&word, raw[i++]) != 0) {
+                free(word.data);
+                return NULL;
+            }
+        } else if (c == '$') {
+            if (expand_var(raw, &i, last_status, &word) != 0) {
+                free(word.data);
+                return NULL;
+            }
+        } else {
+            if (sb_push_char(&word, raw[i++]) != 0) {
+                free(word.data);
+                return NULL;
+            }
+        }
+    }
+    return word.data;
+}
+
+int shell_tokenize_raw(const char *line, TokenList *out) {
     if (line == NULL || out == NULL) {
         return -1;
     }
@@ -208,11 +314,7 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             continue;
         }
 
-        StrBuf word;
-        if (sb_init(&word) != 0) {
-            shell_free_tokens(out);
-            return -1;
-        }
+        size_t start = i;
         while (line[i] != '\0' && !isspace((unsigned char)line[i])) {
             char c = line[i];
             if (c == '|' || c == '<' || c == '>' || c == ';' || c == '&') {
@@ -221,14 +323,9 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             if (c == '\'') {
                 i++;
                 while (line[i] != '\0' && line[i] != '\'') {
-                    if (sb_push_char(&word, line[i++]) != 0) {
-                        free(word.data);
-                        shell_free_tokens(out);
-                        return -1;
-                    }
+                    i++;
                 }
                 if (line[i] != '\'') {
-                    free(word.data);
                     shell_free_tokens(out);
                     return -1;
                 }
@@ -237,69 +334,65 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
                 i++;
                 while (line[i] != '\0' && line[i] != '"') {
                     if (line[i] == '\\' && line[i + 1U] != '\0') {
-                        if (is_dquote_escapable(line[i + 1U])) {
-                            i++;
-                            if (sb_push_char(&word, line[i++]) != 0) {
-                                free(word.data);
-                                shell_free_tokens(out);
-                                return -1;
-                            }
-                        } else {
-                            if (sb_push_char(&word, line[i++]) != 0) {
-                                free(word.data);
-                                shell_free_tokens(out);
-                                return -1;
-                            }
-                        }
-                    } else if (line[i] == '$') {
-                        if (expand_var(line, &i, last_status, &word) != 0) {
-                            free(word.data);
+                        i += is_dquote_escapable(line[i + 1U]) ? 2U : 1U;
+                    } else if (line[i] == '$' && line[i + 1U] == '{') {
+                        if (validate_braced_var(line, &i) != 0) {
                             shell_free_tokens(out);
                             return -1;
                         }
                     } else {
-                        if (sb_push_char(&word, line[i++]) != 0) {
-                            free(word.data);
-                            shell_free_tokens(out);
-                            return -1;
-                        }
+                        i++;
                     }
                 }
                 if (line[i] != '"') {
-                    free(word.data);
                     shell_free_tokens(out);
                     return -1;
                 }
                 i++;
             } else if (c == '\\') {
                 if (line[i + 1U] == '\0') {
-                    free(word.data);
                     shell_free_tokens(out);
                     return -1;
                 }
-                i++;
-                if (sb_push_char(&word, line[i++]) != 0) {
-                    free(word.data);
-                    shell_free_tokens(out);
-                    return -1;
-                }
-            } else if (c == '$') {
-                if (expand_var(line, &i, last_status, &word) != 0) {
-                    free(word.data);
+                i += 2U;
+            } else if (c == '$' && line[i + 1U] == '{') {
+                if (validate_braced_var(line, &i) != 0) {
                     shell_free_tokens(out);
                     return -1;
                 }
             } else {
-                if (sb_push_char(&word, line[i++]) != 0) {
-                    free(word.data);
-                    shell_free_tokens(out);
-                    return -1;
-                }
+                i++;
             }
         }
-        if (push_token(out, &cap, TOK_WORD, word.data) != 0) {
+        size_t wlen = i - start;
+        char *raw_word = (char *)malloc(wlen + 1U);
+        if (raw_word == NULL) {
             shell_free_tokens(out);
             return -1;
+        }
+        memcpy(raw_word, line + start, wlen);
+        raw_word[wlen] = '\0';
+        if (push_token(out, &cap, TOK_WORD, raw_word) != 0) {
+            shell_free_tokens(out);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int shell_tokenize(const char *line, int last_status, TokenList *out) {
+    if (shell_tokenize_raw(line, out) != 0) {
+        return -1;
+    }
+    for (size_t i = 0U; i < out->count; i++) {
+        if (out->items[i].type == TOK_WORD) {
+            char *expanded = shell_expand_word(out->items[i].text, last_status);
+            if (expanded == NULL) {
+                shell_free_tokens(out);
+                return -1;
+            }
+            free(out->items[i].text);
+            out->items[i].text = expanded;
         }
     }
     return 0;

@@ -66,6 +66,8 @@ typedef struct {
     int id;
     pid_t pid;
     int active;
+    int done;
+    int exit_status;
     char cmd[128];
 } ShellJob;
 
@@ -83,6 +85,8 @@ void shell_setup_signals(int interactive);
 void shell_reap_jobs(ShellState *state);
 
 int shell_tokenize(const char *line, int last_status, TokenList *out);
+int shell_tokenize_raw(const char *line, TokenList *out);
+char *shell_expand_word(const char *raw, int last_status);
 void shell_free_tokens(TokenList *list);
 
 int shell_parse(const TokenList *tokens, CommandSequence *seq);

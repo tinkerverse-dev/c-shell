@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,6 +33,22 @@ static int decode_wait_status(int status) {
     return 1;
 }
 
+static int is_executable_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+    return access(path, X_OK) == 0;
+}
+
+static pid_t waitpid_retry(pid_t pid, int *status, int options) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, options);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 int shell_is_builtin(const char *name) {
     if (name == NULL) {
         return 0;
@@ -46,7 +63,7 @@ char *shell_find_in_path(const char *name) {
         return NULL;
     }
     if (strchr(name, '/') != NULL) {
-        return (access(name, X_OK) == 0) ? strdup(name) : NULL;
+        return is_executable_file(name) ? strdup(name) : NULL;
     }
     const char *path_env = getenv("PATH");
     if (path_env == NULL) {
@@ -66,7 +83,7 @@ char *shell_find_in_path(const char *name) {
         memcpy(candidate, dir, actual_len);
         candidate[actual_len] = '/';
         strcpy(candidate + actual_len + 1U, name);
-        if (access(candidate, X_OK) == 0) {
+        if (is_executable_file(candidate)) {
             return candidate;
         }
         free(candidate);
@@ -80,12 +97,17 @@ static int builtin_wait(ShellState *state, const Command *cmd) {
         int last_rc = 0;
         for (size_t i = 0U; i < SHELL_MAX_JOBS; i++) {
             if (state->jobs[i].active) {
-                int st = 0;
-                pid_t r = waitpid(state->jobs[i].pid, &st, 0);
-                state->jobs[i].active = 0;
-                if (r > 0) {
-                    last_rc = decode_wait_status(st);
+                if (state->jobs[i].done) {
+                    last_rc = state->jobs[i].exit_status;
+                } else {
+                    int st = 0;
+                    pid_t r = waitpid_retry(state->jobs[i].pid, &st, 0);
+                    if (r > 0) {
+                        last_rc = decode_wait_status(st);
+                    }
                 }
+                state->jobs[i].active = 0;
+                state->jobs[i].done = 0;
             }
         }
         return last_rc;
@@ -128,10 +150,18 @@ static int builtin_wait(ShellState *state, const Command *cmd) {
             }
         }
 
+        if (matched_slot >= 0 && state->jobs[matched_slot].done) {
+            last_rc = state->jobs[matched_slot].exit_status;
+            state->jobs[matched_slot].active = 0;
+            state->jobs[matched_slot].done = 0;
+            continue;
+        }
+
         int st = 0;
-        pid_t r = waitpid(target_pid, &st, 0);
+        pid_t r = waitpid_retry(target_pid, &st, 0);
         if (matched_slot >= 0) {
             state->jobs[matched_slot].active = 0;
+            state->jobs[matched_slot].done = 0;
         }
         if (r < 0) {
             last_rc = 127;
@@ -227,8 +257,9 @@ int shell_run_builtin(ShellState *state, const Command *cmd) {
         shell_reap_jobs(state);
         for (size_t i = 0U; i < SHELL_MAX_JOBS; i++) {
             if (state->jobs[i].active) {
-                printf("[%d] %ld running %s\n",
-                       state->jobs[i].id, (long)state->jobs[i].pid, state->jobs[i].cmd);
+                printf("[%d] %ld %s %s\n",
+                       state->jobs[i].id, (long)state->jobs[i].pid,
+                       state->jobs[i].done ? "done" : "running", state->jobs[i].cmd);
             }
         }
         fflush(stdout);

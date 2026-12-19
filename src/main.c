@@ -29,5 +29,5 @@ int main(int argc, char **argv) {
         }
         shell_eval_line(&state, line);
     }
-    return state.exit_code;
+    return state.should_exit ? state.exit_code : state.last_status;
 }

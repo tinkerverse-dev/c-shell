@@ -176,6 +176,11 @@ static void test_pipelines_and_redirections(void) {
     read_file_exact("merged.txt", buf, sizeof(buf));
     assert(strstr(buf, "out1") != NULL && strstr(buf, "err3") != NULL);
 
+    /* 2>&1 overrides an earlier 2> file on the same command */
+    assert(shell_eval_line(&st, "sh -c 'echo err_over >&2' 2> err.txt 2>&1 > merged.txt") == 0);
+    read_file_exact("merged.txt", buf, sizeof(buf));
+    assert(strstr(buf, "err_over") != NULL);
+
     /* Missing input file fails cleanly with non-zero status */
     assert(shell_eval_line(&st, "cat < does_not_exist.txt 2> /dev/null") != 0);
 
@@ -207,13 +212,22 @@ static void test_conditionals_exit_codes_and_signals(void) {
     read_file_exact(cmd, buf, sizeof(buf));
     assert(strcmp(buf, "fallback") == 0);
 
-    /* $? propagation across separate shell_eval_line calls */
-    assert(shell_eval_line(&st, "sh -c 'exit 19'") == 19);
-    snprintf(cmd, sizeof(cmd), "printf '%%s' \"$?\" > %s/status.txt", tmpdir);
+    /* Same-line deferred expansion for export/$VAR and $? across chained commands */
+    snprintf(cmd, sizeof(cmd), "export CHAIN_V=live_ok; printf '%%s' \"$CHAIN_V\" > %s/status.txt", tmpdir);
+    assert(shell_eval_line(&st, cmd) == 0);
+    snprintf(cmd, sizeof(cmd), "%s/status.txt", tmpdir);
+    read_file_exact(cmd, buf, sizeof(buf));
+    assert(strcmp(buf, "live_ok") == 0);
+    assert(shell_eval_line(&st, "unset CHAIN_V") == 0);
+
+    snprintf(cmd, sizeof(cmd), "sh -c 'exit 19'; printf '%%s' \"$?\" > %s/status.txt", tmpdir);
     assert(shell_eval_line(&st, cmd) == 0);
     snprintf(cmd, sizeof(cmd), "%s/status.txt", tmpdir);
     read_file_exact(cmd, buf, sizeof(buf));
     assert(strcmp(buf, "19") == 0);
+
+    /* Directories are not reported as executables by shell_find_in_path */
+    assert(shell_find_in_path("/tmp") == NULL);
 
     /* 127 command not found, 126 non-executable file */
     assert(shell_eval_line(&st, "definitely_missing_bin_999 2> /dev/null") == 127);
@@ -265,6 +279,11 @@ static void test_background_jobs_and_wait(void) {
     snprintf(cmd, sizeof(cmd), "%s/bg.txt", tmpdir);
     read_file_exact(cmd, bgbuf, sizeof(bgbuf));
     assert(strcmp(bgbuf, "bg_ok") == 0);
+
+    /* Fast background job that completes BEFORE wait preserves its exit status across reap */
+    assert(shell_eval_line(&st, "sh -c 'exit 9' &") == 0);
+    assert(shell_eval_line(&st, "sleep 0.1") == 0);
+    assert(shell_eval_line(&st, "wait %2") == 9);
 
     /* No active jobs left after wait */
     for (size_t i = 0U; i < SHELL_MAX_JOBS; i++) {
