@@ -27,6 +27,7 @@ static void free_command(Command *cmd) {
     free(cmd->argv);
     free(cmd->redir_in);
     free(cmd->redir_out);
+    free(cmd->redir_err);
 }
 
 static void free_pipeline(Pipeline *pl) {
@@ -36,7 +37,14 @@ static void free_pipeline(Pipeline *pl) {
     free(pl->cmds);
 }
 
+static int is_chain_token(TokenType tt) {
+    return tt == TOK_AND || tt == TOK_OR || tt == TOK_SEMI || tt == TOK_BG;
+}
+
 int shell_parse(const TokenList *tokens, CommandSequence *seq) {
+    if (tokens == NULL || seq == NULL) {
+        return -1;
+    }
     memset(seq, 0, sizeof(*seq));
     if (tokens->count == 0U) {
         return 0;
@@ -49,13 +57,13 @@ int shell_parse(const TokenList *tokens, CommandSequence *seq) {
         memset(&pl, 0, sizeof(pl));
         size_t pl_cap = 0U;
 
-        while (idx < tokens->count) {
+        for (;;) {
             Command cmd;
             memset(&cmd, 0, sizeof(cmd));
 
             while (idx < tokens->count) {
                 const Token *t = &tokens->items[idx];
-                if (t->type == TOK_PIPE || t->type == TOK_AND || t->type == TOK_OR || t->type == TOK_SEMI) {
+                if (t->type == TOK_PIPE || is_chain_token(t->type)) {
                     break;
                 }
                 if (t->type == TOK_WORD) {
@@ -66,6 +74,9 @@ int shell_parse(const TokenList *tokens, CommandSequence *seq) {
                         return -1;
                     }
                     idx++;
+                } else if (t->type == TOK_REDIR_ERR_TO_OUT) {
+                    cmd.err_to_out = 1;
+                    idx++;
                 } else {
                     if (idx + 1U >= tokens->count || tokens->items[idx + 1U].type != TOK_WORD) {
                         free_command(&cmd);
@@ -74,13 +85,25 @@ int shell_parse(const TokenList *tokens, CommandSequence *seq) {
                         return -1;
                     }
                     const char *target = tokens->items[idx + 1U].text;
+                    char *dup = strdup(target);
+                    if (dup == NULL) {
+                        free_command(&cmd);
+                        free_pipeline(&pl);
+                        shell_free_sequence(seq);
+                        return -1;
+                    }
                     if (t->type == TOK_REDIR_IN) {
                         free(cmd.redir_in);
-                        cmd.redir_in = strdup(target);
-                    } else {
+                        cmd.redir_in = dup;
+                    } else if (t->type == TOK_REDIR_OUT || t->type == TOK_REDIR_APPEND) {
                         free(cmd.redir_out);
-                        cmd.redir_out = strdup(target);
+                        cmd.redir_out = dup;
                         cmd.append_out = (t->type == TOK_REDIR_APPEND);
+                    } else {
+                        free(cmd.redir_err);
+                        cmd.redir_err = dup;
+                        cmd.append_err = (t->type == TOK_REDIR_ERR_APPEND);
+                        cmd.err_to_out = 0;
                     }
                     idx += 2U;
                 }
@@ -109,6 +132,11 @@ int shell_parse(const TokenList *tokens, CommandSequence *seq) {
 
             if (idx < tokens->count && tokens->items[idx].type == TOK_PIPE) {
                 idx++;
+                if (idx >= tokens->count) {
+                    free_pipeline(&pl);
+                    shell_free_sequence(seq);
+                    return -1;
+                }
                 continue;
             }
             break;
@@ -123,22 +151,33 @@ int shell_parse(const TokenList *tokens, CommandSequence *seq) {
                 next_op = COND_OR;
             } else if (tt == TOK_SEMI) {
                 next_op = COND_SEMI;
+            } else if (tt == TOK_BG) {
+                next_op = COND_BG;
+                pl.background = 1;
             }
             idx++;
+            if ((next_op == COND_AND || next_op == COND_OR) && idx >= tokens->count) {
+                free_pipeline(&pl);
+                shell_free_sequence(seq);
+                return -1;
+            }
         }
 
         if (seq->count == seq_cap) {
             size_t nc = (seq_cap == 0U) ? 4U : (seq_cap * 2U);
             Pipeline *pg = (Pipeline *)realloc(seq->pipelines, nc * sizeof(Pipeline));
-            ChainOp *og = (ChainOp *)realloc(seq->ops, nc * sizeof(ChainOp));
-            if (pg == NULL || og == NULL) {
-                free(pg);
-                free(og);
+            if (pg == NULL) {
                 free_pipeline(&pl);
                 shell_free_sequence(seq);
                 return -1;
             }
             seq->pipelines = pg;
+            ChainOp *og = (ChainOp *)realloc(seq->ops, nc * sizeof(ChainOp));
+            if (og == NULL) {
+                free_pipeline(&pl);
+                shell_free_sequence(seq);
+                return -1;
+            }
             seq->ops = og;
             seq_cap = nc;
         }

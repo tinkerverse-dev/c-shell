@@ -13,47 +13,76 @@ typedef struct {
     size_t cap;
 } StrBuf;
 
-static void sb_init(StrBuf *sb) {
+static int sb_init(StrBuf *sb) {
     sb->cap = 64U;
     sb->len = 0U;
     sb->data = (char *)malloc(sb->cap);
-    if (sb->data != NULL) {
-        sb->data[0] = '\0';
+    if (sb->data == NULL) {
+        return -1;
     }
+    sb->data[0] = '\0';
+    return 0;
 }
 
-static void sb_push_char(StrBuf *sb, char ch) {
+static int sb_push_char(StrBuf *sb, char ch) {
     if (sb->len + 2U > sb->cap) {
         size_t next_cap = sb->cap * 2U;
         char *grown = (char *)realloc(sb->data, next_cap);
         if (grown == NULL) {
-            return;
+            return -1;
         }
         sb->data = grown;
         sb->cap = next_cap;
     }
     sb->data[sb->len++] = ch;
     sb->data[sb->len] = '\0';
+    return 0;
 }
 
-static void sb_push_str(StrBuf *sb, const char *s) {
+static int sb_push_str(StrBuf *sb, const char *s) {
     for (size_t i = 0; s[i] != '\0'; i++) {
-        sb_push_char(sb, s[i]);
+        if (sb_push_char(sb, s[i]) != 0) {
+            return -1;
+        }
     }
+    return 0;
 }
 
-static void expand_var(const char *line, size_t *pos, int last_status, StrBuf *sb) {
+static int expand_var(const char *line, size_t *pos, int last_status, StrBuf *sb) {
     (*pos)++;
     if (line[*pos] == '?') {
         char num[32];
         snprintf(num, sizeof(num), "%d", last_status);
-        sb_push_str(sb, num);
         (*pos)++;
-        return;
+        return sb_push_str(sb, num);
+    }
+    if (line[*pos] == '{') {
+        (*pos)++;
+        if (line[*pos] == '?' && line[*pos + 1U] == '}') {
+            char num[32];
+            snprintf(num, sizeof(num), "%d", last_status);
+            (*pos) += 2U;
+            return sb_push_str(sb, num);
+        }
+        char name[128];
+        size_t nlen = 0U;
+        while (line[*pos] != '\0' && line[*pos] != '}' && nlen + 1U < sizeof(name)) {
+            if (!isalnum((unsigned char)line[*pos]) && line[*pos] != '_') {
+                return -1;
+            }
+            name[nlen++] = line[*pos];
+            (*pos)++;
+        }
+        if (line[*pos] != '}' || nlen == 0U || isdigit((unsigned char)name[0])) {
+            return -1;
+        }
+        (*pos)++;
+        name[nlen] = '\0';
+        const char *val = getenv(name);
+        return (val != NULL) ? sb_push_str(sb, val) : 0;
     }
     if (!isalpha((unsigned char)line[*pos]) && line[*pos] != '_') {
-        sb_push_char(sb, '$');
-        return;
+        return sb_push_char(sb, '$');
     }
     char name[128];
     size_t nlen = 0U;
@@ -63,12 +92,13 @@ static void expand_var(const char *line, size_t *pos, int last_status, StrBuf *s
     }
     name[nlen] = '\0';
     const char *val = getenv(name);
-    if (val != NULL) {
-        sb_push_str(sb, val);
-    }
+    return (val != NULL) ? sb_push_str(sb, val) : 0;
 }
 
 static int push_token(TokenList *out, size_t *cap, TokenType type, char *text) {
+    if (text == NULL) {
+        return -1;
+    }
     if (out->count == *cap) {
         size_t next_cap = (*cap == 0U) ? 16U : (*cap * 2U);
         Token *grown = (Token *)realloc(out->items, next_cap * sizeof(Token));
@@ -85,7 +115,14 @@ static int push_token(TokenList *out, size_t *cap, TokenType type, char *text) {
     return 0;
 }
 
+static int is_dquote_escapable(char ch) {
+    return ch == '$' || ch == '`' || ch == '"' || ch == '\\' || ch == '\n';
+}
+
 int shell_tokenize(const char *line, int last_status, TokenList *out) {
+    if (line == NULL || out == NULL) {
+        return -1;
+    }
     out->items = NULL;
     out->count = 0U;
     size_t cap = 0U;
@@ -99,7 +136,31 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
         if (line[i] == '#') {
             break;
         }
-        if (line[i] == '&' && line[i + 1] == '&') {
+        if (line[i] == '2' && line[i + 1U] == '>' && line[i + 2U] == '&' && line[i + 3U] == '1') {
+            if (push_token(out, &cap, TOK_REDIR_ERR_TO_OUT, strdup("2>&1")) != 0) {
+                shell_free_tokens(out);
+                return -1;
+            }
+            i += 4U;
+            continue;
+        }
+        if (line[i] == '2' && line[i + 1U] == '>' && line[i + 2U] == '>') {
+            if (push_token(out, &cap, TOK_REDIR_ERR_APPEND, strdup("2>>")) != 0) {
+                shell_free_tokens(out);
+                return -1;
+            }
+            i += 3U;
+            continue;
+        }
+        if (line[i] == '2' && line[i + 1U] == '>') {
+            if (push_token(out, &cap, TOK_REDIR_ERR, strdup("2>")) != 0) {
+                shell_free_tokens(out);
+                return -1;
+            }
+            i += 2U;
+            continue;
+        }
+        if (line[i] == '&' && line[i + 1U] == '&') {
             if (push_token(out, &cap, TOK_AND, strdup("&&")) != 0) {
                 shell_free_tokens(out);
                 return -1;
@@ -107,7 +168,7 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             i += 2U;
             continue;
         }
-        if (line[i] == '|' && line[i + 1] == '|') {
+        if (line[i] == '|' && line[i + 1U] == '|') {
             if (push_token(out, &cap, TOK_OR, strdup("||")) != 0) {
                 shell_free_tokens(out);
                 return -1;
@@ -115,7 +176,7 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             i += 2U;
             continue;
         }
-        if (line[i] == '>' && line[i + 1] == '>') {
+        if (line[i] == '>' && line[i + 1U] == '>') {
             if (push_token(out, &cap, TOK_REDIR_APPEND, strdup(">>")) != 0) {
                 shell_free_tokens(out);
                 return -1;
@@ -123,7 +184,7 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             i += 2U;
             continue;
         }
-        if (line[i] == '|' || line[i] == '<' || line[i] == '>' || line[i] == ';') {
+        if (line[i] == '|' || line[i] == '<' || line[i] == '>' || line[i] == ';' || line[i] == '&') {
             TokenType tt = TOK_PIPE;
             const char *sym = "|";
             if (line[i] == '<') {
@@ -135,6 +196,9 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             } else if (line[i] == ';') {
                 tt = TOK_SEMI;
                 sym = ";";
+            } else if (line[i] == '&') {
+                tt = TOK_BG;
+                sym = "&";
             }
             if (push_token(out, &cap, tt, strdup(sym)) != 0) {
                 shell_free_tokens(out);
@@ -145,16 +209,23 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
         }
 
         StrBuf word;
-        sb_init(&word);
+        if (sb_init(&word) != 0) {
+            shell_free_tokens(out);
+            return -1;
+        }
         while (line[i] != '\0' && !isspace((unsigned char)line[i])) {
             char c = line[i];
-            if (c == '|' || c == '<' || c == '>' || c == ';' || (c == '&' && line[i + 1] == '&')) {
+            if (c == '|' || c == '<' || c == '>' || c == ';' || c == '&') {
                 break;
             }
             if (c == '\'') {
                 i++;
                 while (line[i] != '\0' && line[i] != '\'') {
-                    sb_push_char(&word, line[i++]);
+                    if (sb_push_char(&word, line[i++]) != 0) {
+                        free(word.data);
+                        shell_free_tokens(out);
+                        return -1;
+                    }
                 }
                 if (line[i] != '\'') {
                     free(word.data);
@@ -165,13 +236,33 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
             } else if (c == '"') {
                 i++;
                 while (line[i] != '\0' && line[i] != '"') {
-                    if (line[i] == '\\' && line[i + 1] != '\0') {
-                        i++;
-                        sb_push_char(&word, line[i++]);
+                    if (line[i] == '\\' && line[i + 1U] != '\0') {
+                        if (is_dquote_escapable(line[i + 1U])) {
+                            i++;
+                            if (sb_push_char(&word, line[i++]) != 0) {
+                                free(word.data);
+                                shell_free_tokens(out);
+                                return -1;
+                            }
+                        } else {
+                            if (sb_push_char(&word, line[i++]) != 0) {
+                                free(word.data);
+                                shell_free_tokens(out);
+                                return -1;
+                            }
+                        }
                     } else if (line[i] == '$') {
-                        expand_var(line, &i, last_status, &word);
+                        if (expand_var(line, &i, last_status, &word) != 0) {
+                            free(word.data);
+                            shell_free_tokens(out);
+                            return -1;
+                        }
                     } else {
-                        sb_push_char(&word, line[i++]);
+                        if (sb_push_char(&word, line[i++]) != 0) {
+                            free(word.data);
+                            shell_free_tokens(out);
+                            return -1;
+                        }
                     }
                 }
                 if (line[i] != '"') {
@@ -180,13 +271,30 @@ int shell_tokenize(const char *line, int last_status, TokenList *out) {
                     return -1;
                 }
                 i++;
-            } else if (c == '\\' && line[i + 1] != '\0') {
+            } else if (c == '\\') {
+                if (line[i + 1U] == '\0') {
+                    free(word.data);
+                    shell_free_tokens(out);
+                    return -1;
+                }
                 i++;
-                sb_push_char(&word, line[i++]);
+                if (sb_push_char(&word, line[i++]) != 0) {
+                    free(word.data);
+                    shell_free_tokens(out);
+                    return -1;
+                }
             } else if (c == '$') {
-                expand_var(line, &i, last_status, &word);
+                if (expand_var(line, &i, last_status, &word) != 0) {
+                    free(word.data);
+                    shell_free_tokens(out);
+                    return -1;
+                }
             } else {
-                sb_push_char(&word, line[i++]);
+                if (sb_push_char(&word, line[i++]) != 0) {
+                    free(word.data);
+                    shell_free_tokens(out);
+                    return -1;
+                }
             }
         }
         if (push_token(out, &cap, TOK_WORD, word.data) != 0) {
