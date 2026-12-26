@@ -1,5 +1,8 @@
 # c-shell
 
+[![CI](https://github.com/tinkerverse-dev/c-shell/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/c-shell/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A POSIX shell implemented in C11 using `fork()`, `execvp()`, `pipe()`, `dup2()`, `open()`, `waitpid()`, and `sigaction()`. It tokenizes quoted and escaped input, expands `$VAR`, `${VAR}`, and `$?`, parses command sequences and multi-stage pipelines into an AST, applies input/output/stderr redirections, manages background jobs, and implements core shell builtins.
 
 ## Execution Pipeline
